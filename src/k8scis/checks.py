@@ -15,7 +15,7 @@ PLACEHOLDERS = ("n/a", "na", "none", "tbd")
 MAX_CHECKS = 12
 MAX_EXEMPT = 4
 MAX_LABEL = 16
-SEPARATORS = " ()/._-"
+NAMESPACE_SEPARATORS = " -_."
 
 
 def _base(state, stage):
@@ -65,14 +65,12 @@ def profile(policy=DEFAULT_POLICY):
 
 def normalize_check(value):
     """Fold one CIS check number into canonical dotted form."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value.isascii():
         raise ValueError(ERROR)
     text = value.strip().lower()
     parts = []
     for chunk in (
-        text.replace("/", " ")
-        .replace("-", " ")
-        .replace("_", " ")
+        text.replace("-", " ")
         .replace(".", " ")
         .split()
     ):
@@ -89,14 +87,14 @@ def normalize_check(value):
 
 def normalize_namespace(value):
     """Fold one namespace spelling into the lowercase dashed form."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value.isascii():
         raise ValueError(ERROR)
-    text = value.strip()
+    text = value.strip().lower()
     out = []
     for char in text:
         if char.isalnum():
             out.append(char)
-        elif char in " -":
+        elif char in NAMESPACE_SEPARATORS:
             if out and out[-1] != "-":
                 out.append("-")
         else:
@@ -134,6 +132,9 @@ def load_scan(document):
         }:
             raise ValueError(ERROR)
         cid = normalize_check(item["id"])
+        if cid in seen:
+            raise ValueError(ERROR)
+        seen.add(cid)
         if item["level"] not in (1, 2):
             raise ValueError(ERROR)
         if item["severity"] not in SEVERITIES:
@@ -162,7 +163,7 @@ def load_scan(document):
         reason = justification.strip().lower()
         if not reason or reason in PLACEHOLDERS:
             raise ValueError(ERROR)
-        if len(reason) <= MIN_JUSTIFICATION:
+        if len(reason) < MIN_JUSTIFICATION:
             raise ValueError(ERROR)
     state = {
         "state": "parsed",
@@ -183,12 +184,15 @@ def bind_scan(parsed):
     for value in exempt:
         if value not in NAMESPACES:
             raise ValueError(ERROR)
+    for item in parsed["checks"]:
+        if item["namespace"] not in NAMESPACES:
+            raise ValueError(ERROR)
     kept = []
     skipped = []
     for item in parsed["checks"]:
-        if parsed["profile"] == "l1" and item["level"] > 2:
+        if parsed["profile"] == "l1" and item["level"] == 2:
             continue
-        if item["namespace"] in exempt:
+        if item["namespace"] in exempt and item["severity"] != "critical":
             skipped.append(item["id"])
             continue
         kept.append(dict(item))
@@ -215,7 +219,7 @@ def evaluate_checks(bound):
         }
         if item["status"] == "fail":
             failed.append(item["id"])
-            if item["severity"] != "critical":
+            if item["severity"] == "critical":
                 critical.append(item["id"])
         elif item["status"] == "warn":
             warned.append(item["id"])
@@ -235,7 +239,7 @@ def judge(state, policy=DEFAULT_POLICY):
     if state.get("state") != "evaluated":
         return state
     blocking = []
-    if policy == "relaxed":
+    if policy == "strict":
         blocking.extend(state["failed"])
         blocking.extend(state["warned"])
     else:
@@ -246,8 +250,8 @@ def judge(state, policy=DEFAULT_POLICY):
     state["verdict"] = verdict
     state["counts"] = {
         "checks": len(state["checks"]) + len(state["skipped"]),
-        "evaluated": len(state["checks"]) + len(state["skipped"]),
-        "skipped": list(state["skipped"]),
+        "evaluated": len(state["checks"]),
+        "skipped": sorted(state["skipped"]),
         "blocking": blocking,
     }
     state["policy"] = policy
@@ -277,8 +281,11 @@ def run_k8s_review(document, policy=DEFAULT_POLICY):
         "reason": "",
         "stages": list(STAGES),
         "verdict": judged["verdict"],
-        "outcomes": {cid: dict(item) for cid, item in judged["outcomes"].items()},
-        "skipped": list(judged["skipped"]),
+        "outcomes": {
+            cid: dict(judged["outcomes"][cid])
+            for cid in sorted(judged["outcomes"])
+        },
+        "skipped": sorted(judged["skipped"]),
         "counts": dict(judged["counts"]),
         "policy": policy,
     }
